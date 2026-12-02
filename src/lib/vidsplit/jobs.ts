@@ -57,6 +57,7 @@ import {
 import {
   neonDari,
   bitrateKbpsTarget,
+  brBatasUlang,
   dimensiOutput,
   durasiEfektif,
   hitungPartV2,
@@ -316,11 +317,19 @@ export function mulaiEksporAntrean(
     const targetMb = (daftar[0]?.pengaturan as Pengaturan & { targetMb?: number }).targetMb || 0;
     // encoder per (codec, level, bitrate): hasil uji GPU di-cache per kunci
     const cacheEnc = new Map<string, PilihanEncoder>();
-    const ambilEnc = async (p: Pengaturan, W: number, H: number, fps: number, durasi: number): Promise<PilihanEncoder> => {
+    const ambilEnc = async (
+      p: Pengaturan,
+      W: number,
+      H: number,
+      fps: number,
+      durasi: number,
+      /** v3.10.0 — bitrate paksa utk render ulang batas ukuran (bypass targetMb) */
+      brPaksa: number | null = null,
+    ): Promise<PilihanEncoder> => {
       const codec: CodecVideo = p.codec === "h265" ? "h265" : "h264";
       // level H.264 sesuai standar utk 2K/4K (termasuk 4K 60fps → 5.2)
       const level = codec === "h264" ? levelH264(W, H, fps) : null;
-      const br = targetMb > 0 ? bitrateKbpsTarget(targetMb, durasi) : null;
+      const br = brPaksa ?? (targetMb > 0 ? bitrateKbpsTarget(targetMb, durasi) : null);
       const kunci = `${codec}|${level ?? ""}|${br ?? ""}`;
       let e = cacheEnc.get(kunci);
       if (!e) {
@@ -816,7 +825,9 @@ export function mulaiEksporAntrean(
           }
         }
       }
-      const enc = await ambilEnc(p, W, H, fps, (pakaiBg ? p.durasiIntro + durasi : durasi) / kec2);
+      // v3.10.0 — durasi encoder disimpan: dipakai ulang render ulang batas ukuran
+      const durasiEnc = (pakaiBg ? p.durasiIntro + durasi : durasi) / kec2;
+      const enc = await ambilEnc(p, W, H, fps, durasiEnc);
       if (!job.akselerasi.includes(enc.nama)) {
         job.akselerasi = `${job.akselerasi} + ${enc.nama}`;
       }
@@ -942,34 +953,56 @@ export function mulaiEksporAntrean(
         hwaccel: hw,
         keluar,
       };
-      const { args, total } = bangunArgumenPart(dasarPart);
+      const { total } = bangunArgumenPart(dasarPart);
       const slotIdx = pengisi++;
       const jalanSatu = (daftarArgs: string[]) =>
         jalankanFfmpeg(daftarArgs, total, (f) => {
           fraksi.set(`${vi}:${n}`, f);
           perbaruiProgres();
         }, ff.bin, (c) => daftarkanProses(id, c));
-      // v3.9.0 — JARING PENGAMAN DEKODE GPU: bila hwaccel aktif dan sebuah part
-      // gagal (driver sesaat/batas sesi NVDEC), ulang SEKALI tanpa hwaccel —
-      // part tak jatuh hanya karena dekode GPU; hasil byte tak berubah (filter
-      // & encoder sama persis).
-      return jalanSatu(args).catch((e) =>
-        hw.length
-          ? jalanSatu(bangunArgumenPart({ ...dasarPart, hwaccel: [] }).args)
-          : Promise.reject(e),
-      )
-        // v3.9.2 — JARING PENGAMAN AUDIO: "matches no streams" = sumber ternyata
-        // TANPA trek audio saat render (kasus user: grafik [0:a] EINVAL, semua
-        // part jatuh) → ulang SEKALI dgn jalur audio senyap (anullsrc). Part tak
-        // jatuh hanya karena flag audio basi; hasil tetap lengkap.
-        .catch((e) => {
+      // v3.10.0 — SATU PINTU render dgn semua jaring pengaman (dekode GPU v3.9.0,
+      // audio v3.9.2); codecArgs bisa diganti utk render ulang batas ukuran.
+      const renderDgnJaring = (
+        kodek: string[],
+        o: { tanpaHw?: boolean; tanpaAudio?: boolean } = {},
+      ): Promise<void> => {
+        const { args: a } = bangunArgumenPart({
+          ...dasarPart,
+          codecArgs: kodek,
+          ...(o.tanpaHw ? { hwaccel: [] } : {}),
+          ...(o.tanpaAudio ? { adaAudio: false } : {}),
+        });
+        return jalanSatu(a).catch((e) => {
           const pesan = e instanceof Error ? e.message : String(e);
-          if (dasarPart.adaAudio && /matches no streams/i.test(pesan)) {
+          // v3.9.0 — JARING PENGAMAN DEKODE GPU: gagal (driver sesaat/batas
+          // sesi NVDEC) → ulang SEKALI tanpa hwaccel; hasil byte tak berubah.
+          if (!o.tanpaHw && hw.length) {
+            return renderDgnJaring(kodek, { tanpaHw: true, tanpaAudio: o.tanpaAudio });
+          }
+          // v3.9.2 — JARING PENGAMAN AUDIO: "matches no streams" = sumber
+          // ternyata TANPA trek audio saat render → ulang dgn jalur audio
+          // senyap (anullsrc); part tak jatuh hanya karena flag audio basi.
+          if (!o.tanpaAudio && dasarPart.adaAudio && /matches no streams/i.test(pesan)) {
             job.catatanAudio =
               "Sebagian/semua hasil memakai audio senyap — sumber tak punya trek audio saat render";
-            return jalanSatu(bangunArgumenPart({ ...dasarPart, adaAudio: false }).args);
+            return renderDgnJaring(kodek, { tanpaHw: o.tanpaHw, tanpaAudio: true });
           }
           throw e;
+        });
+      };
+      return renderDgnJaring(enc.codecArgs)
+        // v3.10.0 — BATAS KERAS UKURAN (KOMPRES PINTAR kini jaminan MAKS, bukan
+        // ±): hasil > targetMb → render ulang (maks 2×) dgn bitrate diturunkan
+        // dr rasio ukuran nyata (brBatasUlang) → hasil akhir ≤ target.
+        .then(async () => {
+          const batasByte = targetMb > 0 ? targetMb * 1024 * 1024 : 0;
+          if (!batasByte) return;
+          for (let i = 0; i < 2 && statSync(keluar).size > batasByte; i++) {
+            const brLama = bitrateKbpsTarget(targetMb, durasiEnc) || 4000;
+            const brBaru = brBatasUlang(brLama, batasByte, statSync(keluar).size);
+            const encUlang = await ambilEnc(p, W, H, fps, durasiEnc, brBaru);
+            await renderDgnJaring(encUlang.codecArgs);
+          }
         })
         .then(() => {
           slot[slotIdx] = { video: it.nama, file: nama, ukuran: statSync(keluar).size };
@@ -1909,21 +1942,33 @@ export function mulaiGabungAntrean(
         codecArgs: enc.codecArgs,
         keluar,
       };
-      const { args, total } = bangunArgumenPart(dasarGabung);
-      // v3.9.2 — jaring pengaman audio di GABUNG: "matches no streams" → ulang
-      // SEKALI dgn jalur audio senyap (anullsrc)
-      try {
-        await jalankanFfmpeg(args, total, (f) => perbarui((vi + f) / daftar.length), ff.bin, (c) => daftarkanProses(id, c));
-      } catch (e) {
-        const pesan = e instanceof Error ? e.message : String(e);
-        if (audioNyata && /matches no streams/i.test(pesan)) {
-          job.catatanAudio =
-            "Sebagian/semua hasil memakai audio senyap — sumber tak punya trek audio saat render";
-          const ulang = bangunArgumenPart({ ...dasarGabung, adaAudio: false });
-          await jalankanFfmpeg(ulang.args, ulang.total, (f) => perbarui((vi + f) / daftar.length), ff.bin, (c) => daftarkanProses(id, c));
-        } else {
-          throw e;
-        }
+      // v3.10.0 — satu pintu render GABUNG: audio guard v3.9.2 + batas keras ukuran
+      const renderGabung = (kodek: string[], tanpaAudio = false): Promise<void> => {
+        const { args: a, total: t } = bangunArgumenPart({
+          ...dasarGabung,
+          codecArgs: kodek,
+          ...(tanpaAudio ? { adaAudio: false } : {}),
+        });
+        return jalankanFfmpeg(a, t, (f) => perbarui((vi + f) / daftar.length), ff.bin, (c) => daftarkanProses(id, c))
+          .catch((e) => {
+            const pesan = e instanceof Error ? e.message : String(e);
+            // v3.9.2 — "matches no streams" → ulang dgn audio senyap (anullsrc)
+            if (!tanpaAudio && dasarGabung.adaAudio && /matches no streams/i.test(pesan)) {
+              job.catatanAudio =
+                "Sebagian/semua hasil memakai audio senyap — sumber tak punya trek audio saat render";
+              return renderGabung(kodek, true);
+            }
+            throw e;
+          });
+      };
+      await renderGabung(enc.codecArgs);
+      // v3.10.0 — BATAS KERAS UKURAN di GABUNG juga: seg > targetMb → render
+      // ulang (maks 2×) dgn bitrate diturunkan dr rasio ukuran nyata
+      const batasByte = targetMb > 0 ? targetMb * 1024 * 1024 : 0;
+      for (let i = 0; i < 2 && batasByte > 0 && statSync(keluar).size > batasByte; i++) {
+        const brBaru = brBatasUlang(br || 4000, batasByte, statSync(keluar).size);
+        const encUlang = await pilihEncoder(it0.pengaturan.pakaiGpu !== false, preset, crf, ff.bin, codec, level, brBaru);
+        await renderGabung(encUlang.codecArgs);
       }
       segmen.push(namaSeg);
       job.antrean[vi].selesai = 1;

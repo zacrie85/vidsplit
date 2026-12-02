@@ -49,6 +49,11 @@ const LABEL_STATUS: Record<string, string> = {
   dibatalkan: "dibatalkan",
 };
 
+/** v3.10.0 — override resolusi PRESET 720p: ditempel ke pengaturan tiap video
+ *  saat ekspor (tanpa mengubah pengaturan tersimpan user). Mode "asli" tetap
+ *  ikut sumber — 720p berlaku untuk mode vertikal (blur/crop/warna/template). */
+const PAKSA_720P = { resolusi: "720" as const, resolusiOutput: "720p" as const };
+
 export function PanelEkspor({
   daftar,
   opsiEkspor,
@@ -88,6 +93,9 @@ export function PanelEkspor({
   // v2.0.0 — GABUNG VIDEO + KOMPRES PINTAR
   const [menggabung, setMenggabung] = useState(false);
   const [targetMb, setTargetMb] = useState<string>("");
+  // v3.10.0 — PRESET 720p + MAKS UKURAN: satu klik → resolusi semua video
+  // dipaksa 720p saat ekspor + targetMb jadi batas KERAS (≤, bukan ±)
+  const [paksa720, setPaksa720] = useState(false);
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
   // v0.58.0 — pengaman poling: respons >800 ms dulu MENUMPUK request (respons LAMA
   // bisa menimpa progres BARU → bar mundur) dan kegagalan jaring ditelan diam
@@ -199,7 +207,8 @@ export function PanelEkspor({
             file: v.file,
             nama: v.nama,
             logo: v.pengaturan.logoId || undefined,
-            pengaturan: v.pengaturan,
+            // v3.10.0 — preset 720p: resolusi SEMUA video dipaksa 720p saat ekspor
+            pengaturan: { ...v.pengaturan, ...(paksa720 ? PAKSA_720P : {}) },
             // v3.4.0 — override subtitle VOCALIS/SRT ikut dikirim per video
             ...(v.subs && v.subs.length ? { subs: v.subs.slice(0, 5000) } : {}),
           })),
@@ -483,7 +492,8 @@ export function PanelEkspor({
             file: v.file,
             nama: v.nama,
             logo: v.pengaturan.logoId || undefined,
-            pengaturan: v.pengaturan,
+            // v3.10.0 — preset 720p ikut di jalur GABUNG
+            pengaturan: { ...v.pengaturan, ...(paksa720 ? PAKSA_720P : {}) },
           })),
           modeEkspor,
           ...(Number(targetMb) > 0 ? { targetMb: Number(targetMb) } : {}),
@@ -697,6 +707,26 @@ export function PanelEkspor({
 
       {/* v2.0.0 — KOMPRES PINTAR: target ukuran MB (opsional) */}
       <div className="mt-2 rounded-xl border border-slate-700/50 bg-slate-800/40 p-3">
+        {/* v3.10.0 — PRESET SATU KLIK: 720p + maks 50MB per file */}
+        <button
+          type="button"
+          onClick={() => {
+            const nyala = !paksa720;
+            setPaksa720(nyala);
+            setTargetMb(nyala ? "50" : "");
+            if (nyala) {
+              toast.success("Preset aktif — 720p HD & maksimal 50 MB per file hasil split");
+            }
+          }}
+          aria-pressed={paksa720}
+          className={`mb-2 flex w-full items-center justify-center gap-2 rounded-lg border px-3 py-2 text-xs font-semibold transition ${
+            paksa720
+              ? "border-amber-400 bg-amber-400/20 text-amber-200"
+              : "border-amber-400/40 bg-amber-400/10 text-amber-300 hover:bg-amber-400/20"
+          }`}
+        >
+          {paksa720 ? "✓" : "🎯"} PRESET 720p · MAKS 50MB / FILE {paksa720 ? "AKTIF" : ""}
+        </button>
         <label className="block">
           <span className="mb-1 block text-xs text-slate-400">
             KOMPRES PINTAR — target ukuran hasil (MB, kosong = bebas)
@@ -704,7 +734,7 @@ export function PanelEkspor({
           <input
             type="number"
             min={0}
-            placeholder="mis. 45 → hasil ±45 MB per part / segmen"
+            placeholder="mis. 45 → hasil MAKS 45 MB per part / segmen"
             value={targetMb}
             onChange={(e) => setTargetMb(e.target.value)}
             className="w-full rounded-lg border border-slate-700 bg-slate-800/70 p-2 text-sm text-slate-100 outline-none placeholder:text-slate-500 focus:border-amber-400/70"
@@ -712,7 +742,10 @@ export function PanelEkspor({
         </label>
         <p className="mt-1 text-[11px] text-slate-500">
           Bila diisi, bitrate video dihitung dari durasi tiap video (audio 192 kbps
-          dikurangi) dan mengutamakan target ini di atas kualitas bawaan.
+          dikurangi) — dan target ini dijaga keras: bila hasil masih lebih besar,
+          part dirender ulang otomatis dengan bitrate lebih kecil sampai ≤ target.
+          Preset 720p dipaksa saat ekspor (pengaturan per video tak berubah); mode
+          &quot;asli&quot; tetap mengikuti resolusi sumber.
         </p>
       </div>
 

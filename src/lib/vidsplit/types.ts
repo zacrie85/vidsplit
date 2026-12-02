@@ -1436,6 +1436,16 @@ export function bitrateKbpsTarget(targetMb: number, durasiDetik: number): number
   return Math.round(Math.min(100_000, Math.max(200, video)));
 }
 
+/** v3.10.0 — bitrate ULANG bila hasil melebihi batas keras ukuran (KOMPRES
+ *  PINTAR kini jadi jaminan MAKS, bukan ±): turunkan bitrate sebanding rasio
+ *  ukuran nyata dr batas, dgn margin 10% utk mux/overhead & variasi encoder.
+ *  Murni — dites unit (uji-v3100). brLama ≤ 0 / ukuran ≤ 0 → brLama. */
+export function brBatasUlang(brLama: number, batasByte: number, ukuranByte: number): number {
+  if (!(brLama > 0) || !(batasByte > 0) || !(ukuranByte > 0)) return Math.max(200, Math.round(brLama));
+  const rasio = (batasByte / ukuranByte) * 0.9;
+  return Math.max(200, Math.round(brLama * rasio));
+}
+
 /** v0.38.0 — salinan SELEKTIF utk tombol "Terapkan pengaturan video #N ke SEMUA video".
  *  Yang mengikuti video sumber HANYA 3 kartu ini:
  *   • kartu 1 — Cara ubah ke vertikal (mode, warna latar, posisi potong, zoom
